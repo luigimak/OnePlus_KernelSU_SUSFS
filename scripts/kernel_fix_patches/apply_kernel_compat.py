@@ -1076,6 +1076,20 @@ RULES: tuple[Rule, ...] = (
             ),
         ),
     ),
+
+    # --- Debug logging ----------------------------------------------------
+    Rule(
+        rule_id="all-susfs-sus-path-hit-log",
+        stage=2,
+        targets=(Target("*"),),
+        description="Enable SUSFS_LOGI hit log in susfs_is_inode_sus_path (test)",
+        edit=ReplaceRegex(
+            relative_path="fs/susfs.c",
+            pattern=r"^([ \t]*)//(SUSFS_LOGI\(\"hiding path with ino '%lu'\\n\", inode->i_ino\);)$",
+            replacement=r"\1\2",
+            expected_count=2,
+        ),
+    ),
 )
 
 
