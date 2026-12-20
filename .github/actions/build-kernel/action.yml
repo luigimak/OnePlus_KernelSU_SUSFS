@@ -456,6 +456,11 @@ runs:
           echo "KERNEL_VER=$VERSION.$PATCHLEVEL"
           echo "TKERNEL_VER=$FULL_VERSION"
           echo "KERNEL_FULL_VER=$ANDROID_VERSION-$FULL_VERSION"
+          echo "COMPAT_PY=${GITHUB_WORKSPACE}/action-source/scripts/kernel_fix_patches/apply_kernel_compat.py"
+          echo "COMPAT_KMI=$ANDROID_VERSION-$VERSION.$PATCHLEVEL"
+          echo "COMPAT_SUBLEVEL=$SUBLEVEL"
+          # Outside the kernel tree so git clean / repo sync cannot wipe it.
+          echo "COMPAT_STATE=${RUNNER_TEMP}/susfs-compat-state-${ANDROID_VERSION}-${VERSION}.${PATCHLEVEL}.json"
           if [ "${{ env.OP_SUSFS }}" = true ]; then
             echo "SUSFS_KERNEL_BRANCH=gki-$ANDROID_VERSION-$VERSION.$PATCHLEVEL"
           fi
@@ -911,9 +916,7 @@ runs:
       run: |
         echo "::group::Clean Up ABI Protected Exports"
         set -euo pipefail
-        cd "$KERNEL_PLATFORM_FOLDER"
-        rm -f common/android/abi_gki_protected_exports_* || true
-        sed -i 's/protected_modules = \[.*\]/protected_modules = []/' common/modules.bzl || true
+        python3 "$COMPAT_PY" --stage abi-exports --root "$COMMON_KERNEL_FOLDER" --kmi "$COMPAT_KMI" --sublevel "$COMPAT_SUBLEVEL" --soc "$OP_SOC" --state "$COMPAT_STATE"
         echo "::endgroup::"
 
     - name: Add KernelSU Next
@@ -1155,12 +1158,8 @@ runs:
 
         cd "$COMMON_KERNEL_FOLDER"
 
-        COMPAT_PY="${GITHUB_WORKSPACE}/action-source/scripts/kernel_fix_patches/apply_kernel_compat.py"
-        # Outside the kernel tree so git clean / repo sync cannot wipe it.
-        COMPAT_STATE="${RUNNER_TEMP}/susfs-compat-state-${ANDROID_VER}-${KERNEL_VER}.json"
-
-        KMI="${ANDROID_VER}-${KERNEL_VER}"
-        SUBLEVEL="${TKERNEL_VER##*.}"
+        KMI="$COMPAT_KMI"
+        SUBLEVEL="$COMPAT_SUBLEVEL"
         MAIN_PATCH="$SUSFS_FOLDER/kernel_patches/50_add_susfs_in_${SUSFS_KERNEL_BRANCH}.patch"
 
         if ! [[ "$SUBLEVEL" =~ ^[0-9]+$ ]]; then
@@ -1170,7 +1169,7 @@ runs:
 
         echo "KMI=$KMI SUBLEVEL=$SUBLEVEL"
 
-        python3 "$COMPAT_PY" --stage 1 --root "$COMMON_KERNEL_FOLDER" --kmi "$KMI" --sublevel "$SUBLEVEL" --soc "$OP_SOC" --state "$COMPAT_STATE"
+        python3 "$COMPAT_PY" --stage susfs-pre --root "$COMMON_KERNEL_FOLDER" --kmi "$KMI" --sublevel "$SUBLEVEL" --soc "$OP_SOC" --state "$COMPAT_STATE"
 
         # Stays in the workflow: Python never invokes `patch`.
         if [ "$ANDROID_VER" = "android15" ] && [ "$KERNEL_VER" = "6.6" ]; then
@@ -1241,7 +1240,7 @@ runs:
           echo "All rejected hunks successfully resolved by companion fix patch!"
         fi
 
-        python3 "$COMPAT_PY" --stage 2 --root "$COMMON_KERNEL_FOLDER" --kmi "$KMI" --sublevel "$SUBLEVEL" --soc "$OP_SOC" --state "$COMPAT_STATE"
+        python3 "$COMPAT_PY" --stage susfs-post --root "$COMMON_KERNEL_FOLDER" --kmi "$KMI" --sublevel "$SUBLEVEL" --soc "$OP_SOC" --state "$COMPAT_STATE"
 
         patch -p1 --forward < "$KERNEL_PATCHES_FOLDER/common/hide_adb_jdwp_sockets.patch"
 
@@ -1283,7 +1282,7 @@ runs:
           echo "::warning::BBG setup script failed, continuing anyway"
         fi
         echo "CONFIG_BBG=y" >> common/arch/arm64/configs/gki_defconfig
-        sed -i '/^config LSM$/,/^help$/{ /^[[:space:]]*default/ { /baseband_guard/! s/selinux/selinux,baseband_guard/ } }' common/security/Kconfig
+        python3 "$COMPAT_PY" --stage bbg --root "$COMMON_KERNEL_FOLDER" --kmi "$COMPAT_KMI" --sublevel "$COMPAT_SUBLEVEL" --soc "$OP_SOC" --state "$COMPAT_STATE"
         
         case "$OP_BRANCH" in
           wild/sm8850|wild/sm8845)
@@ -1830,13 +1829,13 @@ runs:
         CUSTOM_LOCALVERSION="-${ANDROID_VER}-${OP_UNAME}"
         echo "CUSTOM_LOCALVERSION=$CUSTOM_LOCALVERSION" >> "$GITHUB_ENV"
 
-    - name: Disable GPUEB
+    - name: Apply Pre-Build Kernel Compat Edits
       shell: bash
-      if: ${{ env.KERNEL_VER == '5.10' && (startsWith(env.OP_SOC, 'dimensity') || startsWith(env.OP_SOC, 'helio')) }}
       run: |
         set -euo pipefail
-        echo "Disabling GPUEB for MTK kernel 5.10"
-        sed -i '/obj-y.*gpueb/d' "$COMMON_KERNEL_FOLDER/drivers/gpu/mediatek/Makefile"
+        echo "::group::Pre-build kernel compat edits (GPUEB on MTK 5.10, setlocalversion)"
+        python3 "$COMPAT_PY" --stage pre-build --root "$COMMON_KERNEL_FOLDER" --kmi "$COMPAT_KMI" --sublevel "$COMPAT_SUBLEVEL" --soc "$OP_SOC" --state "$COMPAT_STATE"
+        echo "::endgroup::"
 
     - name: Apply Fake config.gz patch
       shell: bash
@@ -2042,7 +2041,6 @@ runs:
         if [ -n "${LOCAL_LOCALVERSION:-}" ]; then
           scripts/config --file "$OUT/.config" --set-str LOCALVERSION "${LOCAL_LOCALVERSION}"
           scripts/config --file "$OUT/.config" -d LOCALVERSION_AUTO || true
-          sed -i 's/scm_version="$(scm_version --short)"/scm_version=""/' scripts/setlocalversion
         fi
         
         if [ "${{ inputs.optimize_level }}" = "O3" ]; then
