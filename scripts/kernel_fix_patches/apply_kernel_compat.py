@@ -1,15 +1,22 @@
 #!/usr/bin/env python3
 """
-SUSFS compatibility file-edit framework.
+Kernel source compatibility file-edit framework (SUSFS + build-time edits).
 
-Stage 1 (pre):  prepare an old kernel source tree so a SUSFS patch
-                (50_add_susfs_in_*.patch, or a fixed variant of it) can apply.
-Stage 2 (post): re-inspect the FINAL patched tree and finish/undo
-                compatibility edits. Never trusts stage-1 line numbers.
+Rules are grouped in named stages, each invoked by the workflow at the point
+where the edit has to happen (see STAGES):
+
+  susfs-pre   (alias 1/pre)   prepare an old kernel source tree so a SUSFS
+                              patch (50_add_susfs_in_*.patch, or a fixed
+                              variant of it) can apply.
+  susfs-post  (alias 2/post)  re-inspect the FINAL patched tree and
+                              finish/undo compatibility edits. Never trusts
+                              stage-1 line numbers.
+  abi-exports, bbg, pre-build build-system edits that used to be shell
+                              sed/rm one-liners in the workflow.
 
 This script does NOT invoke `patch`. GitHub Actions remains responsible for
 selecting and applying 50_add_susfs...patch (or a fixed replacement) between
-stage 1 and stage 2.
+susfs-pre and susfs-post.
 
 See Readme.md in this directory for full usage documentation.
 """
@@ -44,6 +51,7 @@ class Context:
     state: dict = field(default_factory=lambda: {"changed": {}})
     # dry-run only: in-memory file contents, so later rules see earlier edits
     overlay: dict[str, str] = field(default_factory=dict)
+    state_dirty: bool = False
 
     def path(self, relative_path: str) -> Path:
         p = self.root / relative_path
@@ -85,12 +93,15 @@ class Context:
 
     def remember_pre_stage_change(self, rule_id: str) -> None:
         self.state.setdefault("changed", {})[rule_id] = True
+        self.state_dirty = True
 
     def meta(self) -> dict:
         return {"kmi": self.kmi, "sublevel": self.sublevel, "soc": self.soc}
 
     def save_state(self) -> None:
-        if self.dry_run:
+        # Only stages that record pre-change info need the file; others must
+        # not create one (the default path is inside the kernel tree).
+        if self.dry_run or not self.state_dirty:
             return
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.state_path.with_suffix(self.state_path.suffix + ".tmp")
@@ -146,6 +157,12 @@ class Target:
 # =============================================================================
 # Predicates (used as Rule.when)
 # =============================================================================
+
+def file_exists(relative_path: str) -> Callable[[Context], bool]:
+    """Rule.when helper: run only if the file exists (otherwise the rule is
+    logged as skipped instead of raising)."""
+    return lambda ctx: (ctx.root / relative_path).is_file()
+
 
 def has_regex(ctx: Context, relative_path: str, pattern: str) -> bool:
     return re.search(pattern, ctx.read_text(relative_path), flags=re.MULTILINE) is not None
@@ -585,6 +602,12 @@ class ReplaceRegex(Edit):
                        equals exactly this value.
       flags           Default re.MULTILINE. Add re.DOTALL for patterns that
                        must span blank lines.
+      within          Optional Scope (BraceScope or LineRangeScope): the
+                       pattern is applied only inside each scope range (the
+                       lines of the range joined by "\\n", without the final
+                       newline). Ranges must not overlap. A scope that finds
+                       no range means no match (LineRangeScope) or an error
+                       (BraceScope).
     """
     relative_path: str
     pattern: str
@@ -592,10 +615,25 @@ class ReplaceRegex(Edit):
     must_find: bool = False
     expected_count: int | None = None
     flags: int = re.MULTILINE
+    within: Scope | None = None
+
+    def _sub_within(self, ctx: Context) -> tuple[str, int]:
+        lines = ctx.read_lines(self.relative_path)
+        count = 0
+        for start, end in sorted(self.within.ranges(lines), reverse=True):
+            segment = "\n".join(lines[start:end])
+            new, n = re.subn(self.pattern, self.replacement, segment, flags=self.flags)
+            if n:
+                lines[start:end] = new.split("\n")
+                count += n
+        return "\n".join(lines) + "\n", count
 
     def apply(self, ctx: Context) -> bool:
-        content = ctx.read_text(self.relative_path)
-        output, count = re.subn(self.pattern, self.replacement, content, flags=self.flags)
+        if self.within is not None:
+            output, count = self._sub_within(ctx)
+        else:
+            content = ctx.read_text(self.relative_path)
+            output, count = re.subn(self.pattern, self.replacement, content, flags=self.flags)
 
         if count == 0:
             if self.must_find:
@@ -648,6 +686,32 @@ class ReplaceExactLine(Edit):
 
 
 @dataclass
+class RemoveFiles(Edit):
+    """
+    Delete files matching glob pattern(s) relative to the kernel root
+    (`rm -f`): no match is not an error, directories are never removed, and a
+    pattern that is absolute or contains `..` is rejected.
+    """
+    patterns: tuple[str, ...]
+
+    def apply(self, ctx: Context) -> bool:
+        removed = False
+        for pattern in self.patterns:
+            if Path(pattern).is_absolute() or ".." in Path(pattern).parts:
+                raise CompatError(f"RemoveFiles: pattern must stay inside the root: {pattern}")
+            for path in sorted(ctx.root.glob(pattern)):
+                if not (path.is_file() or path.is_symlink()):
+                    continue
+                rel = path.relative_to(ctx.root)
+                if ctx.dry_run:
+                    log(f"[dry-run] would remove {rel}")
+                else:
+                    path.unlink()
+                removed = True
+        return removed
+
+
+@dataclass
 class Composite(Edit):
     """Groups multiple edits under one rule_id. NOT transactional: if a
     later sub-edit raises, earlier sub-edits in this Composite have already
@@ -668,17 +732,32 @@ class Composite(Edit):
 
 Predicate = Callable[[Context], bool]
 
+# Stage names. Each is invoked by the workflow at the point where its edits
+# have to happen. Numeric/legacy names are accepted as aliases.
+STAGES = ("susfs-pre", "susfs-post", "abi-exports", "bbg", "pre-build")
+STAGE_ALIASES = {"1": "susfs-pre", "pre": "susfs-pre", "2": "susfs-post", "post": "susfs-post"}
+
+
+def normalize_stage(value: int | str) -> str:
+    name = STAGE_ALIASES.get(str(value), str(value))
+    if name not in STAGES:
+        raise CompatError(f"unknown stage {value!r}; valid: {', '.join(STAGES)} (aliases: 1, 2, pre, post)")
+    return name
+
 
 @dataclass
 class Rule:
     rule_id: str
-    stage: int                      # 1 or 2
+    stage: int | str                # a name from STAGES (1/2 = susfs-pre/susfs-post)
     targets: tuple[Target, ...]
     edit: Edit
     when: Predicate | None = None
     track_pre_change: bool = False
     requires_pre_change: str | None = None
     description: str = ""
+
+    def __post_init__(self) -> None:
+        self.stage = normalize_stage(self.stage)
 
     def matches(self, ctx: Context) -> bool:
         return any(t.matches(ctx) for t in self.targets)
@@ -1098,6 +1177,66 @@ RULES: tuple[Rule, ...] = (
             ),
         ),
     ),
+
+    # --- Build-system edits (were shell sed/rm in build-kernel/action.yml) --
+    Rule(
+        rule_id="all-abi-protected-exports-remove",
+        stage="abi-exports",
+        targets=(Target("*"),),
+        description="Remove GKI ABI protected-exports lists",
+        edit=RemoveFiles(("android/abi_gki_protected_exports_*",)),
+    ),
+    Rule(
+        rule_id="all-modules-bzl-empty-protected-modules",
+        stage="abi-exports",
+        targets=(Target("*"),),
+        when=file_exists("modules.bzl"),  # absent on older trees (5.10/5.15)
+        description="Empty protected_modules in modules.bzl",
+        edit=ReplaceRegex(
+            relative_path="modules.bzl",
+            pattern=r"protected_modules = \[.*\]",
+            replacement="protected_modules = []",
+        ),
+    ),
+    Rule(
+        rule_id="all-bbg-lsm-default",
+        stage="bbg",
+        targets=(Target("*"),),
+        description="Add baseband_guard to the default LSM list in security/Kconfig",
+        edit=ReplaceRegex(
+            relative_path="security/Kconfig",
+            # every `default` line of `config LSM` without baseband_guard yet:
+            # first "selinux" -> "selinux,baseband_guard"
+            pattern=r"^(?![^\n]*baseband_guard)([ \t]*default\b[^\n]*?)selinux",
+            replacement=r"\1selinux,baseband_guard",
+            within=LineRangeScope(r"^config LSM$", r"^\s*help\s*$"),
+        ),
+    ),
+    Rule(
+        rule_id="mtk-5-10-disable-gpueb",
+        stage="pre-build",
+        targets=(
+            Target("android12-5.10", soc=("dimensity*", "helio*")),
+            Target("android13-5.10", soc=("dimensity*", "helio*")),
+        ),
+        description="Drop gpueb from the MediaTek GPU Makefile on 5.10",
+        edit=ReplaceRegex(
+            relative_path="drivers/gpu/mediatek/Makefile",
+            pattern=r"^.*obj-y.*gpueb.*(?:\n|\Z)",
+            replacement="",
+        ),
+    ),
+    Rule(
+        rule_id="all-setlocalversion-no-scm",
+        stage="pre-build",
+        targets=(Target("*"),),
+        description="Stop scripts/setlocalversion from appending the SCM suffix",
+        edit=ReplaceRegex(
+            relative_path="scripts/setlocalversion",
+            pattern=re.escape('scm_version="$(scm_version --short)"'),
+            replacement='scm_version=""',
+        ),
+    ),
 )
 
 
@@ -1105,7 +1244,7 @@ RULES: tuple[Rule, ...] = (
 # Stage runner
 # =============================================================================
 
-def run_stage(ctx: Context, stage: int) -> None:
+def run_stage(ctx: Context, stage: str) -> None:
     for rule in RULES:
         if rule.stage != stage:
             continue
@@ -1126,7 +1265,7 @@ def run_stage(ctx: Context, stage: int) -> None:
 
         if changed:
             log(f"apply {rule.rule_id}: {rule.description or 'source updated'}")
-            if stage == 1 and rule.track_pre_change and not ctx.dry_run:
+            if stage == "susfs-pre" and rule.track_pre_change and not ctx.dry_run:
                 ctx.remember_pre_stage_change(rule.rule_id)
         else:
             log(f"skip {rule.rule_id}: already in desired state")
@@ -1138,7 +1277,10 @@ def run_stage(ctx: Context, stage: int) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--stage", required=True, choices=("1", "2", "pre", "post"))
+    parser.add_argument(
+        "--stage", required=True,
+        help=f"one of {', '.join(STAGES)} (aliases: 1/pre = susfs-pre, 2/post = susfs-post)",
+    )
     parser.add_argument("--root", required=True, type=Path)
     parser.add_argument("--kmi", required=True)
     parser.add_argument("--sublevel", required=True, type=int)
@@ -1150,7 +1292,10 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    stage = 1 if args.stage in ("1", "pre") else 2
+    try:
+        stage = normalize_stage(args.stage)
+    except CompatError as exc:
+        parser.error(str(exc))
     root = args.root.resolve()
 
     if not root.is_dir():
