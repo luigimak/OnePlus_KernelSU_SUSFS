@@ -11,7 +11,7 @@ This script does NOT invoke `patch`. GitHub Actions remains responsible for
 selecting and applying 50_add_susfs...patch (or a fixed replacement) between
 stage 1 and stage 2.
 
-See README.md in this directory for full usage documentation.
+See Readme.md in this directory for full usage documentation.
 """
 
 from __future__ import annotations
@@ -42,6 +42,8 @@ class Context:
     soc: str = ""
     dry_run: bool = False
     state: dict = field(default_factory=lambda: {"changed": {}})
+    # dry-run only: in-memory file contents, so later rules see earlier edits
+    overlay: dict[str, str] = field(default_factory=dict)
 
     def path(self, relative_path: str) -> Path:
         p = self.root / relative_path
@@ -50,17 +52,30 @@ class Context:
         return p
 
     def read_text(self, relative_path: str) -> str:
-        return self.path(relative_path).read_text(encoding="utf-8")
+        p = self.path(relative_path)
+        if relative_path in self.overlay:
+            return self.overlay[relative_path]
+        # Byte-exact: no newline translation (read_text() would turn lone \r
+        # into \n).
+        return p.read_bytes().decode("utf-8")
 
     def read_lines(self, relative_path: str) -> list[str]:
-        return self.read_text(relative_path).splitlines()
+        # Split on "\n" only: str.splitlines() also splits on \f (^L), \v,
+        # \x85, ... which kernel sources contain, and write_lines would then
+        # turn them into newlines.
+        text = self.read_text(relative_path)
+        lines = text.split("\n")
+        if lines and lines[-1] == "":
+            lines.pop()
+        return lines
 
     def write_text(self, relative_path: str, content: str) -> None:
         p = self.path(relative_path)
         if self.dry_run:
             log(f"[dry-run] would write {relative_path}")
+            self.overlay[relative_path] = content
             return
-        p.write_text(content, encoding="utf-8")
+        p.write_bytes(content.encode("utf-8"))
 
     def write_lines(self, relative_path: str, lines: list[str]) -> None:
         self.write_text(relative_path, "\n".join(lines) + "\n")
@@ -71,11 +86,15 @@ class Context:
     def remember_pre_stage_change(self, rule_id: str) -> None:
         self.state.setdefault("changed", {})[rule_id] = True
 
+    def meta(self) -> dict:
+        return {"kmi": self.kmi, "sublevel": self.sublevel, "soc": self.soc}
+
     def save_state(self) -> None:
         if self.dry_run:
             return
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.state_path.with_suffix(self.state_path.suffix + ".tmp")
+        self.state["meta"] = self.meta()
         tmp.write_text(json.dumps(self.state, indent=2, sort_keys=True) + "\n")
         tmp.replace(self.state_path)
 
@@ -160,9 +179,12 @@ def needs_vma_pad_start_fallback(ctx: Context) -> bool:
     return True
 
 def temporary_pagemap_locals_are_unused(ctx: Context) -> bool:
-    file = "fs/proc/task_mmu.c"
-    content = ctx.read_text(file)
-    stripped = re.sub(r"(?m)^\tunsigned int nr_subpages = __PAGE_SIZE / PAGE_SIZE;\n?", "", content)
+    # Scoped to pagemap_read(): `res` is a common identifier elsewhere in the
+    # file and would make a whole-file check almost always report "in use".
+    lines = ctx.read_lines("fs/proc/task_mmu.c")
+    start, end = BraceScope(r"^static ssize_t pagemap_read\(").ranges(lines)[0]
+    body = "\n".join(lines[start:end])
+    stripped = re.sub(r"(?m)^\tunsigned int nr_subpages = __PAGE_SIZE / PAGE_SIZE;\n?", "", body)
     stripped = re.sub(r"(?m)^\tpagemap_entry_t \*res = NULL;\n?", "", stripped)
     return (
         re.search(r"\bnr_subpages\b", stripped) is None
@@ -664,7 +686,7 @@ class Rule:
 
 # =============================================================================
 # Compatibility recipes
-# (This is the section you extend for new KMI/sublevel cases. See README.md.)
+# (This is the section you extend for new KMI/sublevel cases. See Readme.md.)
 # =============================================================================
 
 RULES: tuple[Rule, ...] = (
@@ -843,7 +865,7 @@ RULES: tuple[Rule, ...] = (
         stage=2,
         targets=(Target("android13-5.15"),),
         requires_pre_change="a13-515-trace-blk-header-temp",
-        description="Remove temporary trace/hooks/blk.h if the patch did not consume it",
+        description="Remove the temporary trace/hooks/blk.h added in stage 1 (expected_count=1 fails if the patch added it too)",
         edit=RemoveExactLines(
             relative_path="fs/namespace.c",
             lines_to_remove=("#include <trace/hooks/blk.h>",),
@@ -868,7 +890,7 @@ RULES: tuple[Rule, ...] = (
         stage=2,
         targets=(Target("android14-6.1"),),
         requires_pre_change="a14-61-trace-blk-header-temp",
-        description="Remove temporary trace/hooks/blk.h if the patch did not consume it",
+        description="Remove the temporary trace/hooks/blk.h added in stage 1 (expected_count=1 fails if the patch added it too)",
         edit=RemoveExactLines(
             relative_path="fs/namespace.c",
             lines_to_remove=("#include <trace/hooks/blk.h>",),
@@ -894,7 +916,7 @@ RULES: tuple[Rule, ...] = (
         stage=2,
         targets=(Target("android13-5.15"),),
         requires_pre_change="a13-515-trace-mm-header-temp",
-        description="Remove temporary trace/hooks/mm.h if the patch did not consume it",
+        description="Remove the temporary trace/hooks/mm.h added in stage 1 (expected_count=1 fails if the patch added it too)",
         edit=RemoveExactLines(
             relative_path="fs/proc/task_mmu.c",
             lines_to_remove=("#include <trace/hooks/mm.h>",),
@@ -919,7 +941,7 @@ RULES: tuple[Rule, ...] = (
         stage=2,
         targets=(Target("android16-6.12", max_sublevel=91),),
         requires_pre_change="a16-6-12-dma-buf-header-temp",
-        description="Remove temporary linux/dma-buf.h if the patch did not consume it",
+        description="Remove the temporary linux/dma-buf.h added in stage 1 (expected_count=1 fails if the patch added it too)",
         edit=RemoveExactLines(
             relative_path="fs/exec.c",
             lines_to_remove=("#include <linux/dma-buf.h>",),
@@ -1122,7 +1144,10 @@ def main() -> int:
     parser.add_argument("--sublevel", required=True, type=int)
     parser.add_argument("--soc", default="", help="Target SoC name / family (e.g. dimensity9000, kalama)",)
     parser.add_argument("--state", type=Path)
-    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument(
+        "--dry-run", action="store_true",
+        help="log only; rules in the same stage still see each other's edits (in memory)",
+    )
     args = parser.parse_args()
 
     stage = 1 if args.stage in ("1", "pre") else 2
@@ -1143,6 +1168,11 @@ def main() -> int:
         dry_run=args.dry_run,
         state=load_state(state_path),
     )
+
+    saved_meta = ctx.state.get("meta")
+    if saved_meta is not None and saved_meta != ctx.meta():
+        log(f"ignoring state file from a different target {saved_meta}: {state_path}")
+        ctx.state = {"changed": {}}
 
     try:
         log(f"stage={stage}, kmi={ctx.kmi}, sublevel={ctx.sublevel}, soc={ctx.soc or 'any'}, root={ctx.root}")
