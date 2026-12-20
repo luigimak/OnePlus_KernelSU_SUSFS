@@ -5,9 +5,9 @@ A declarative, idempotent Python engine for adapting Android Common Kernel (ACK)
 Designed to run in two distinct stages (before and after out-of-tree patches such as SUSFS) to guarantee clean, deterministic patch application without fuzzy hunks or broken git states.
 
 ```
-scripts/
+scripts/kernel_fix_patches/
 ├── apply_kernel_compat.py   # this framework
-└── README.md                            # this file
+└── Readme.md                # this file
 ```
 
 ---
@@ -40,7 +40,7 @@ they never assume anything about where stage 1 left things.
 ## 2. CLI usage
 
 ```bash
-python3 scripts/apply_kernel_compat.py \
+python3 scripts/kernel_fix_patches/apply_kernel_compat.py \
   --stage 1 \
   --root "$COMMON_KERNEL_FOLDER" \
   --kmi "$KMI" \
@@ -50,7 +50,7 @@ python3 scripts/apply_kernel_compat.py \
 
 # ... GitHub Actions applies 50_add_susfs_...patch (or a fixed variant) here ...
 
-python3 scripts/apply_kernel_compat.py \
+python3 scripts/kernel_fix_patches/apply_kernel_compat.py \
   --stage 2 \
   --root "$COMMON_KERNEL_FOLDER" \
   --kmi "$KMI" \
@@ -66,8 +66,8 @@ python3 scripts/apply_kernel_compat.py \
 | `--kmi` | yes | e.g. `android15-6.6` — must match `Target.kmi` |
 | `--sublevel` | yes | Integer, e.g. `30` — matched against `Target.min_sublevel`/`max_sublevel` |
 | `--soc` | no | Target SoC name or family, e.g. `dimensity9000`, `kalama`. Defaults to `""`. Matched against `Target.soc` (supports `*` wildcards). |
-| `--state` | no | JSON file tracking which stage-1 rules actually changed something. Defaults to `<root>/.susfs-compat-state.json`. **Use a path outside the kernel tree** (e.g. `$RUNNER_TEMP`) so it isn't accidentally included in build artifacts or git-added. |
-| `--dry-run` | no | Logs what would happen; writes nothing; state file is not updated |
+| `--state` | no | JSON file tracking which stage-1 rules actually changed something. Defaults to `<root>/.susfs-compat-state.json`. **Use a path outside the kernel tree** (e.g. `$RUNNER_TEMP`) so it isn't accidentally included in build artifacts or git-added. The file records `kmi`/`sublevel`/`soc`; if they differ from the current run the file is ignored (logged) and overwritten at the end of the run. |
+| `--dry-run` | no | Logs what would happen; writes nothing; state file is not updated. Rules within the same stage see each other's edits (kept in memory); stage 2 does not see a dry-run stage 1, since nothing was written. |
 
 Exit code `0` = success, `1` = a `CompatError` was raised (handled failure,
 message explains why), `2` = bad `--root`.
@@ -83,7 +83,7 @@ STATE_FILE="$RUNNER_TEMP/susfs-compat-${KMI}-${SUBLEVEL}.json"
 
 cd "$COMMON_KERNEL_FOLDER"
 
-python3 "$GITHUB_WORKSPACE/scripts/apply_kernel_compat.py" \
+python3 "$GITHUB_WORKSPACE/scripts/kernel_fix_patches/apply_kernel_compat.py" \
   --stage 1 --root "$COMMON_KERNEL_FOLDER" --kmi "$KMI" --sublevel "$SUBLEVEL" --soc "$OP_SOC" \
   --state "$STATE_FILE"
 
@@ -102,7 +102,7 @@ else
   exit 1
 fi
 
-python3 "$GITHUB_WORKSPACE/scripts/apply_kernel_compat.py" \
+python3 "$GITHUB_WORKSPACE/scripts/kernel_fix_patches/apply_kernel_compat.py" \
   --stage 2 --root "$COMMON_KERNEL_FOLDER" --kmi "$KMI" --sublevel "$SUBLEVEL" --soc "$OP_SOC" \
   --state "$STATE_FILE"
 ```
@@ -295,7 +295,7 @@ RemoveExactLines(
 | `relative_path` | File to edit |
 | `lines_to_remove` | One or more exact, whitespace-sensitive lines |
 | `occurrence` | Which match(es), after `within` filtering, to actually remove |
-| `expected_count` | **Strongly recommended.** Raise `CompatError` unless exactly this many matches are found. The single biggest safety net against accidentally nuking every occurrence of a generic line. |
+| `expected_count` | **Strongly recommended.** Raise `CompatError` if matches are found but their number differs from this. Zero matches is **not** an error (returns "no change"), which keeps the rule idempotent on re-runs. The single biggest safety net against accidentally nuking every occurrence of a generic line. |
 | `within` | A `Scope` (see below) restricting which matches are even eligible. Matches outside scope ranges are ignored entirely — not counted, not removed. |
 
 ⚠️ **Without `expected_count` or `within`, this removes every line in the
@@ -606,12 +606,37 @@ Composite((
 
 ## 7. Full case catalog
 
+Cases are patterns. Those marked *(example)* are illustrative and have no rule
+in `RULES`; the others mirror rules in `apply_kernel_compat.py`.
+
+### Rules currently in `RULES`
+
+| rule_id | Stage | Target | Purpose |
+|---|---|---|---|
+| `a15-66-trace-fs-header` | 1 | a15-6.6 | add `trace/hooks/fs.h` to `fs/namespace.c` |
+| `a15-66-zswap-header` | 1 | a15-6.6, ≤57 | add `linux/zswap.h` to `mm/memory.c` |
+| `a15-66-dma-buf-header` | 1 | a15-6.6, ≤92 | add `linux/dma-buf.h` to `fs/proc/base.c` |
+| `a14-61-dma-buf-header` | 1 | a14-6.1 | same, `fs/proc/base.c` |
+| `a15-66-expand-last-vma-block` / `-restore-` | 1 / 2 | a15-6.6, ≤30 | temporary braces (case F) |
+| `a15-66-temporary-pagemap-locals` / `-remove-unused-temporary-pagemap-locals` | 1 / 2 | a15-6.6, ≤30 | temporary locals (case G) |
+| `a13-515-swap-slots-remove-temporarily` / `-restore` | 1 / 2 | a13-5.15, ≥123 | case C |
+| `a13-515-trace-blk-header-temp` / `-revert` | 1 / 2 | a13-5.15 | case R |
+| `a13-515-trace-mm-header-temp` / `-revert` | 1 / 2 | a13-5.15 | case R (`fs/proc/task_mmu.c`) |
+| `a14-61-trace-blk-header-temp` / `-revert` | 1 / 2 | a14-6.1 | case R |
+| `a16-6-12-dma-buf-header-temp` / `-revert` | 1 / 2 | a16-6.12, ≤91 | case R (`fs/exec.c`, `linux/dma-buf.h`) |
+| `namei-set-nameidata-3arg` | 2 | a12-5.10, a13-5.10 | case I |
+| `old-kernel-show-pad-return` | 2 | a12-5.10, a13-5.15, a14-6.1 | case M |
+| `mtk-tfa98xx-firmware-dotdot-exception` | 1 | a12-5.10 ≥226, dimensity/helio | case Q |
+| `dont-export-test-task-ux` | 1 | a14-6.1, ≥141 | drop `EXPORT_SYMBOL_GPL(test_task_ux)` from `block/blk-mq.c` (vendor module exports it) |
+| `oneplus-nord5-align-kabi-ce5` | 1 | a14-6.1, ≥157 | reorder `task_struct` KABI slots in `sched.h` (guarded by `needs_nord5_kabi_alignment`) |
+| `vma-pad-start-fallback` | 2 | any | case L |
+
 ### A — Permanent missing header
 ```python
 Rule(
     rule_id="a14-61-dma-buf-header",
     stage=1,
-    targets=(Target("android14-6.1", max_sublevel=141),),
+    targets=(Target("android14-6.1"),),
     edit=InsertRelative(
         relative_path="fs/proc/base.c",
         anchors=(r"^#include <linux/cpufreq_times\.h>$",),
@@ -776,7 +801,7 @@ line text alone (`pagemap_entry_t *res = NULL;`) is not unique-looking —
 without scoping, a file-wide removal could delete an unrelated local in a
 different function that happens to share the same declaration text.
 
-### H — Comment/code block deletion
+### H — Comment/code block deletion *(example)*
 ```python
 Rule(
     rule_id="fdinfo-remove-inline-mask-comment",
@@ -805,7 +830,7 @@ Rule(
 )
 ```
 
-### J — Whole-file symbol rename
+### J — Whole-file symbol rename *(example)*
 ```python
 Rule(
     rule_id="a16-612-rename-vma-pages",
@@ -822,7 +847,7 @@ Leave `expected_count=None` unless you've audited the exact call-site count
 for every SUSFS version you support — otherwise a future SUSFS revision
 adding one more call site would trip a false alarm.
 
-### K — Mutually exclusive stage-2 rules based on final header content
+### K — Mutually exclusive stage-2 rules based on final header content *(example)*
 ```python
 def header_declares_fold_fixup(ctx: Context) -> bool:
     header = ctx.root / "include/linux/page_size_compat.h"
@@ -1013,6 +1038,16 @@ Rule(
 )
 ```
 
+### R — Temporary include for patch context, removed in stage 2
+Stage 1 adds an `#include` so the SUSFS patch context matches
+(`track_pre_change=True`); stage 2 removes it again with
+`RemoveExactLines(expected_count=1)`, gated by `requires_pre_change`.
+- If the include already existed before stage 1, the insert is a no-op,
+  nothing is tracked and the revert is skipped — a native include is never
+  removed.
+- If the patch itself also adds the include, the revert finds 2 matches and
+  fails loudly instead of guessing.
+
 ---
 
 ## 8. State file format
@@ -1023,9 +1058,15 @@ Rule(
     "a15-66-expand-last-vma-block": true,
     "a15-66-temporary-pagemap-locals": true,
     "a13-515-swap-slots-remove-temporarily": true
-  }
+  },
+  "meta": {"kmi": "android15-6.6", "sublevel": 20, "soc": "sun"}
 }
 ```
+
+- `meta` is written on save. A state file whose `meta` differs from the
+  current `--kmi`/`--sublevel`/`--soc` is ignored, so stale state from another
+  target cannot trigger a revert. The stage-1 run does **not** clear the
+  file: delete it when re-checking out the same tree.
 
 - Only stage-1 rules with `track_pre_change=True` ever write an entry.
 - Stage-2 rules with `requires_pre_change="<id>"` read this to decide
