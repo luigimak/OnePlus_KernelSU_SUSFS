@@ -15,16 +15,32 @@ scripts/kernel_fix_patches/
 ## 1. Pipeline shape
 
 ```
-stage 1 (pre)  ──►  GitHub Actions applies 50_add_susfs_...patch
-                     (or a complete fixed/alternate variant of it)
-                                 │
-                                 ▼
-stage 2 (post) ──►  re-inspect the FINAL tree, finish/undo edits
+susfs-pre  ──►  GitHub Actions applies 50_add_susfs_...patch
+                 (or a complete fixed/alternate variant of it)
+                             │
+                             ▼
+susfs-post ──►  re-inspect the FINAL tree, finish/undo edits
 ```
 
+`susfs-pre`/`susfs-post` are the historical "stage 1/2" (still accepted as
+the aliases `1`/`pre` and `2`/`post`). The workflow calls the script at other
+points too, always from the step where the edit used to be a shell
+`sed`/`rm`, so order and the step's `if:` are unchanged:
+
+| Stage | Called from (`build-kernel/action.yml`) | Used for |
+|---|---|---|
+| `susfs-pre` / `susfs-post` | "Apply SUSFS Patches" (gated by `OP_SUSFS`) | SUSFS patch context/fixes |
+| `abi-exports` | "Clean Up ABI Protected Exports" | remove ABI protected-exports lists, empty `protected_modules` |
+| `bbg` | "Add BBG" (gated by `OP_BBG`) | baseband_guard in the default LSM list |
+| `pre-build` | "Apply Pre-Build Kernel Compat Edits" | MTK 5.10 GPUEB, `setlocalversion` |
+
+A new stage needs a name in `STAGES` (script) and one call in the workflow.
+An edit that must also run on builds without SUSFS must **not** use
+`susfs-pre`/`susfs-post`: those only run when SUSFS is enabled.
+
 The Python script **never calls `patch` itself**. GitHub Actions is
-responsible for choosing and running the actual SUSFS patch between stage 1
-and stage 2. This keeps patch-selection logic (dry-run, fallback-on-failure)
+responsible for choosing and running the actual SUSFS patch between
+`susfs-pre` and `susfs-post`. This keeps patch-selection logic (dry-run, fallback-on-failure)
 in the CI step where it belongs, and keeps this script purely about
 file-level C source edits.
 
@@ -41,7 +57,7 @@ they never assume anything about where stage 1 left things.
 
 ```bash
 python3 scripts/kernel_fix_patches/apply_kernel_compat.py \
-  --stage 1 \
+  --stage susfs-pre \
   --root "$COMMON_KERNEL_FOLDER" \
   --kmi "$KMI" \
   --sublevel "$SUBLEVEL" \
@@ -51,7 +67,7 @@ python3 scripts/kernel_fix_patches/apply_kernel_compat.py \
 # ... GitHub Actions applies 50_add_susfs_...patch (or a fixed variant) here ...
 
 python3 scripts/kernel_fix_patches/apply_kernel_compat.py \
-  --stage 2 \
+  --stage susfs-post \
   --root "$COMMON_KERNEL_FOLDER" \
   --kmi "$KMI" \
   --sublevel "$SUBLEVEL" \
@@ -61,12 +77,12 @@ python3 scripts/kernel_fix_patches/apply_kernel_compat.py \
 
 | Flag | Required | Meaning |
 |---|---|---|
-| `--stage` | yes | `1`/`pre` = before the SUSFS patch; `2`/`post` = after |
+| `--stage` | yes | One of `susfs-pre`, `susfs-post`, `abi-exports`, `bbg`, `pre-build` (aliases: `1`/`pre` = `susfs-pre`, `2`/`post` = `susfs-post`). Unknown names are rejected. |
 | `--root` | yes | Path to the kernel source tree (`common/`) |
 | `--kmi` | yes | e.g. `android15-6.6` — must match `Target.kmi` |
 | `--sublevel` | yes | Integer, e.g. `30` — matched against `Target.min_sublevel`/`max_sublevel` |
 | `--soc` | no | Target SoC name or family, e.g. `dimensity9000`, `kalama`. Defaults to `""`. Matched against `Target.soc` (supports `*` wildcards). |
-| `--state` | no | JSON file tracking which stage-1 rules actually changed something. Defaults to `<root>/.susfs-compat-state.json`. **Use a path outside the kernel tree** (e.g. `$RUNNER_TEMP`) so it isn't accidentally included in build artifacts or git-added. The file records `kmi`/`sublevel`/`soc`; if they differ from the current run the file is ignored (logged) and overwritten at the end of the run. |
+| `--state` | no | JSON file tracking which stage-1 rules actually changed something. Defaults to `<root>/.susfs-compat-state.json`. **Use a path outside the kernel tree** (e.g. `$RUNNER_TEMP`) so it isn't accidentally included in build artifacts or git-added. The file records `kmi`/`sublevel`/`soc`; if they differ from the current run the file is ignored (logged) and replaced the next time stage `susfs-pre` records a change. The file is written **only** when a `track_pre_change` rule changed something, so other stages never create it. |
 | `--dry-run` | no | Logs what would happen; writes nothing; state file is not updated. Rules within the same stage see each other's edits (kept in memory); stage 2 does not see a dry-run stage 1, since nothing was written. |
 
 Exit code `0` = success, `1` = a `CompatError` was raised (handled failure,
@@ -84,7 +100,7 @@ STATE_FILE="$RUNNER_TEMP/susfs-compat-${KMI}-${SUBLEVEL}.json"
 cd "$COMMON_KERNEL_FOLDER"
 
 python3 "$GITHUB_WORKSPACE/scripts/kernel_fix_patches/apply_kernel_compat.py" \
-  --stage 1 --root "$COMMON_KERNEL_FOLDER" --kmi "$KMI" --sublevel "$SUBLEVEL" --soc "$OP_SOC" \
+  --stage susfs-pre --root "$COMMON_KERNEL_FOLDER" --kmi "$KMI" --sublevel "$SUBLEVEL" --soc "$OP_SOC" \
   --state "$STATE_FILE"
 
 MAIN_PATCH="$SUSFS_FOLDER/kernel_patches/50_add_susfs_in_${{ env.SUSFS_KERNEL_BRANCH }}.patch"
@@ -103,7 +119,7 @@ else
 fi
 
 python3 "$GITHUB_WORKSPACE/scripts/kernel_fix_patches/apply_kernel_compat.py" \
-  --stage 2 --root "$COMMON_KERNEL_FOLDER" --kmi "$KMI" --sublevel "$SUBLEVEL" --soc "$OP_SOC" \
+  --stage susfs-post --root "$COMMON_KERNEL_FOLDER" --kmi "$KMI" --sublevel "$SUBLEVEL" --soc "$OP_SOC" \
   --state "$STATE_FILE"
 ```
 
@@ -163,7 +179,7 @@ Rule(
 | Field | Meaning |
 |---|---|
 | `rule_id` | Globally unique ID. Used as the state-file key and referenced by `requires_pre_change`. Convention: `"<kmi-short>-<what>"`, e.g. `"a15-66-zswap-header"`; use `"all-..."` for `Target("*")` rules. |
-| `stage` | `1` = before SUSFS patch, `2` = after. |
+| `stage` | A name from `STAGES` (§1). `1` = `susfs-pre`, `2` = `susfs-post` are accepted. |
 | `targets` | Tuple of `Target`, OR'd. |
 | `edit` | An `Edit` instance (see §5). |
 | `when` | Extra guard evaluated against the **current** file content, independent of KMI/sublevel. Use this to react to what the applied patch actually produced. |
@@ -430,12 +446,14 @@ ReplaceRegex(
     must_find: bool = False,
     expected_count: int | None = None,
     flags: int = re.MULTILINE,
+    within: Scope | None = None,
 )
 ```
 
 | Field | Meaning |
 |---|---|
-| `pattern` | Regex matched against the **whole file content** |
+| `within` | Optional `Scope` (§5.2): the pattern is applied only inside each scope range (its lines joined by `\n`, no final newline). Ranges must not overlap. `LineRangeScope` with no start match = no change; `BraceScope` raises. |
+| `pattern` | Regex matched against the **whole file content** (or each `within` range) |
 | `replacement` | Replacement string; supports `\1`, `\2`, ... backreferences |
 | `must_find` | Raise if the pattern matches **zero** times — use for rewrites that must never silently no-op |
 | `expected_count` | Raise unless the substitution count equals exactly this |
@@ -539,7 +557,23 @@ ReplaceExactLine(
 
 ---
 
-### 5.6 `Composite`
+### 5.6 `RemoveFiles`
+
+```python
+RemoveFiles(patterns: tuple[str, ...])
+```
+
+`rm -f` for glob patterns relative to the kernel root. No match is not an
+error (idempotent), directories are never removed, and absolute or `..`
+patterns are rejected.
+
+```python
+RemoveFiles(("android/abi_gki_protected_exports_*",))
+```
+
+---
+
+### 5.7 `Composite`
 
 ```python
 Composite(edits: tuple[Edit, ...])
@@ -597,6 +631,9 @@ Composite((
 | Rewrite a structural, possibly multi-line pattern | `ReplaceRegex` |
 | Swap one exact literal line for another | `ReplaceExactLine` |
 | Rename a symbol/token file-wide | `ReplaceRegex` with `\b...\b`, plus `expected_count` if auditable |
+| Delete files (`rm -f`) | `RemoveFiles` |
+| Replace text only inside a block/range (e.g. one Kconfig symbol) | `ReplaceRegex(..., within=LineRangeScope/BraceScope)` |
+| Run only if a file exists (older trees lack it), logged as skip | `when=file_exists("path")` |
 | Bundle 2+ edits as one logical/trackable change | `Composite` |
 | React to actual file content rather than KMI/sublevel | add `when=...`, often with `targets=(Target("*"),)` |
 | Undo something only if you added it, and only if the patch didn't finalize it there itself | `track_pre_change=True` (stage 1) + `requires_pre_change="<id>"` + a `when` guard (stage 2) |
@@ -611,7 +648,7 @@ in `RULES`; the others mirror rules in `apply_kernel_compat.py`.
 
 ### Rules currently in `RULES`
 
-| rule_id | Stage | Target | Purpose |
+| rule_id | Stage (`1`/`2` = `susfs-pre`/`susfs-post`) | Target | Purpose |
 |---|---|---|---|
 | `a15-66-trace-fs-header` | 1 | a15-6.6 | add `trace/hooks/fs.h` to `fs/namespace.c` |
 | `a15-66-zswap-header` | 1 | a15-6.6, ≤57 | add `linux/zswap.h` to `mm/memory.c` |
@@ -630,6 +667,11 @@ in `RULES`; the others mirror rules in `apply_kernel_compat.py`.
 | `dont-export-test-task-ux` | 1 | a14-6.1, ≥141 | drop `EXPORT_SYMBOL_GPL(test_task_ux)` from `block/blk-mq.c` (vendor module exports it) |
 | `oneplus-nord5-align-kabi-ce5` | 1 | a14-6.1, ≥157 | reorder `task_struct` KABI slots in `sched.h` (guarded by `needs_nord5_kabi_alignment`) |
 | `vma-pad-start-fallback` | 2 | any | case L |
+| `all-abi-protected-exports-remove` | `abi-exports` | any | `RemoveFiles` of `android/abi_gki_protected_exports_*` |
+| `all-modules-bzl-empty-protected-modules` | `abi-exports` | any, only if `modules.bzl` exists | `protected_modules = []` (older trees lack the file: logged as skip) |
+| `all-bbg-lsm-default` | `bbg` | any | add `baseband_guard` to the `config LSM` defaults (`within` + `LineRangeScope`) |
+| `mtk-5-10-disable-gpueb` | `pre-build` | a12/a13-5.10, dimensity*/helio* | delete the `gpueb` line in `drivers/gpu/mediatek/Makefile` (missing file = error) |
+| `all-setlocalversion-no-scm` | `pre-build` | any | `scm_version=""` in `scripts/setlocalversion` |
 
 ### A — Permanent missing header
 ```python
@@ -1068,7 +1110,7 @@ Stage 1 adds an `#include` so the SUSFS patch context matches
   target cannot trigger a revert. The stage-1 run does **not** clear the
   file: delete it when re-checking out the same tree.
 
-- Only stage-1 rules with `track_pre_change=True` ever write an entry.
+- Only `susfs-pre` rules with `track_pre_change=True` ever write an entry, and the file is only written when one did.
 - Stage-2 rules with `requires_pre_change="<id>"` read this to decide
   whether to run at all.
 - Store it **outside** the kernel tree (`$RUNNER_TEMP/...`) so it's never
