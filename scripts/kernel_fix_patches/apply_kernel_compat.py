@@ -2,6 +2,9 @@
 """
 SUSFS compatibility file-edit framework.
 
+Stage 0 (general): default stage for edits that are not tied to the SUSFS
+                patch; the workflow calls it at the point where the edit has
+                to happen.
 Stage 1 (pre):  prepare an old kernel source tree so a SUSFS patch
                 (50_add_susfs_in_*.patch, or a fixed variant of it) can apply.
 Stage 2 (post): re-inspect the FINAL patched tree and finish/undo
@@ -11,7 +14,7 @@ This script does NOT invoke `patch`. GitHub Actions remains responsible for
 selecting and applying 50_add_susfs...patch (or a fixed replacement) between
 stage 1 and stage 2.
 
-See README.md in this directory for full usage documentation.
+See Readme.md in this directory for full usage documentation.
 """
 
 from __future__ import annotations
@@ -127,6 +130,12 @@ class Target:
 # =============================================================================
 # Predicates (used as Rule.when)
 # =============================================================================
+
+def file_exists(relative_path: str) -> Callable[[Context], bool]:
+    """Rule.when helper: run only if the file exists (otherwise the rule is
+    logged as skipped instead of raising)."""
+    return lambda ctx: (ctx.root / relative_path).is_file()
+
 
 def has_regex(ctx: Context, relative_path: str, pattern: str) -> bool:
     return re.search(pattern, ctx.read_text(relative_path), flags=re.MULTILINE) is not None
@@ -626,6 +635,31 @@ class ReplaceExactLine(Edit):
 
 
 @dataclass
+class DeleteFile(Edit):
+    """
+    Delete the files matching glob pattern(s) relative to the kernel root
+    (`rm -f`): no match is not an error and directories are never removed.
+    A pattern that is absolute or contains `..` is rejected.
+    """
+    patterns: tuple[str, ...]
+
+    def apply(self, ctx: Context) -> bool:
+        removed = False
+        for pattern in self.patterns:
+            if Path(pattern).is_absolute() or ".." in Path(pattern).parts:
+                raise CompatError(f"DeleteFile: pattern must stay inside the root: {pattern}")
+            for path in sorted(ctx.root.glob(pattern)):
+                if not (path.is_file() or path.is_symlink()):
+                    continue
+                if ctx.dry_run:
+                    log(f"[dry-run] would delete {path.relative_to(ctx.root)}")
+                else:
+                    path.unlink()
+                removed = True
+        return removed
+
+
+@dataclass
 class Composite(Edit):
     """Groups multiple edits under one rule_id. NOT transactional: if a
     later sub-edit raises, earlier sub-edits in this Composite have already
@@ -650,9 +684,9 @@ Predicate = Callable[[Context], bool]
 @dataclass
 class Rule:
     rule_id: str
-    stage: int                      # 1 or 2
     targets: tuple[Target, ...]
     edit: Edit
+    stage: int = 0                  # 0 = general (default), 1 = pre-SUSFS, 2 = post-SUSFS
     when: Predicate | None = None
     track_pre_change: bool = False
     requires_pre_change: str | None = None
@@ -1116,7 +1150,7 @@ def run_stage(ctx: Context, stage: int) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--stage", required=True, choices=("1", "2", "pre", "post"))
+    parser.add_argument("--stage", required=True, choices=("0", "1", "2", "pre", "post"))
     parser.add_argument("--root", required=True, type=Path)
     parser.add_argument("--kmi", required=True)
     parser.add_argument("--sublevel", required=True, type=int)
@@ -1125,7 +1159,7 @@ def main() -> int:
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
 
-    stage = 1 if args.stage in ("1", "pre") else 2
+    stage = {"0": 0, "1": 1, "pre": 1, "2": 2, "post": 2}[args.stage]
     root = args.root.resolve()
 
     if not root.is_dir():
