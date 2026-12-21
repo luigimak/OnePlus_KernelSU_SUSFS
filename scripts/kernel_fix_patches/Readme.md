@@ -70,7 +70,7 @@ python3 scripts/apply_kernel_compat.py \
 | `--kmi` | yes | e.g. `android15-6.6` — must match `Target.kmi` |
 | `--sublevel` | yes | Integer, e.g. `30` — matched against `Target.min_sublevel`/`max_sublevel` |
 | `--soc` | no | Target SoC name or family, e.g. `dimensity9000`, `kalama`. Defaults to `""`. Matched against `Target.soc` (supports `*` wildcards). |
-| `--state` | no | JSON file tracking which stage-1 rules actually changed something. Defaults to `<root>/.susfs-compat-state.json`. **Use a path outside the kernel tree** (e.g. `$RUNNER_TEMP`) so it isn't accidentally included in build artifacts or git-added. |
+| `--state` | no | JSON file tracking which stage-1 rules actually changed something. Defaults to `<root>/.susfs-compat-state.json`. **Use a path outside the kernel tree** (e.g. `$RUNNER_TEMP`) so it isn't accidentally included in build artifacts or git-added. The file is written at the end of **every** run, stage 0 included, so a stage-0 call without `--state` would create it inside the kernel tree. |
 | `--dry-run` | no | Logs what would happen; writes nothing; state file is not updated |
 
 Exit code `0` = success, `1` = a `CompatError` was raised (handled failure,
@@ -554,6 +554,8 @@ Deletes the files matching glob pattern(s) relative to the kernel root
 removed, and an absolute pattern or one containing `..` raises
 `CompatError`. Returns `True` only if at least one file was deleted.
 
+Illustrative example (there is no such rule in `RULES`):
+
 ```python
 Rule(
     rule_id="all-abi-protected-exports-remove",
@@ -566,8 +568,18 @@ Rule(
 #### `file_exists(path)` — optional files
 
 `when=file_exists("some/file")` runs the rule only if the file exists;
-otherwise the rule is logged as skipped. Without it, an edit on a missing
-file raises `CompatError`. Use it for files that exist only on some trees.
+otherwise the rule is logged as skipped. Use it for files that exist only on
+some trees.
+
+Behaviour on a missing file **without** it:
+
+| Edit | Missing file |
+|---|---|
+| `InsertRelative`, `RemoveExactLines`, `RemoveBlock`, `ReplaceRegex`, `ReplaceExactLine` | `CompatError` (the job fails) |
+| `DeleteFile` | no error, nothing is deleted (`rm -f` semantics) |
+
+So `file_exists` is only needed for the edits that read the file;
+`DeleteFile` never needs it.
 
 ---
 
@@ -978,7 +990,7 @@ information isn't passed to the script and shouldn't need to be. Everything
 stage 2 decides is derived from reading the tree.
 
 ### O — Dependent sub-edits bundled together
-See `Composite` example in §5.6.
+See `Composite` example in §5.7.
 
 ### P — Safety nets on rewrites
 ```python
