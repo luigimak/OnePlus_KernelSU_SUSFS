@@ -22,6 +22,10 @@ stage 1 (pre)  ──►  GitHub Actions applies 50_add_susfs_...patch
 stage 2 (post) ──►  re-inspect the FINAL tree, finish/undo edits
 ```
 
+Stage 0 (**general**, the default) is not part of this sequence: it holds
+edits that are not tied to the SUSFS patch. The workflow calls
+`--stage 0` at the point where the edit has to happen.
+
 The Python script **never calls `patch` itself**. GitHub Actions is
 responsible for choosing and running the actual SUSFS patch between stage 1
 and stage 2. This keeps patch-selection logic (dry-run, fallback-on-failure)
@@ -61,7 +65,7 @@ python3 scripts/apply_kernel_compat.py \
 
 | Flag | Required | Meaning |
 |---|---|---|
-| `--stage` | yes | `1`/`pre` = before the SUSFS patch; `2`/`post` = after |
+| `--stage` | yes | `0` = general (default stage of a rule); `1`/`pre` = before the SUSFS patch; `2`/`post` = after |
 | `--root` | yes | Path to the kernel source tree (`common/`) |
 | `--kmi` | yes | e.g. `android15-6.6` — must match `Target.kmi` |
 | `--sublevel` | yes | Integer, e.g. `30` — matched against `Target.min_sublevel`/`max_sublevel` |
@@ -150,9 +154,9 @@ targets=(Target("android14-6.1"), Target("android15-6.6", max_sublevel=30))
 ```python
 Rule(
     rule_id: str,
-    stage: int,
     targets: tuple[Target, ...],
     edit: Edit,
+    stage: int = 0,
     when: Callable[[Context], bool] | None = None,
     track_pre_change: bool = False,
     requires_pre_change: str | None = None,
@@ -163,7 +167,7 @@ Rule(
 | Field | Meaning |
 |---|---|
 | `rule_id` | Globally unique ID. Used as the state-file key and referenced by `requires_pre_change`. Convention: `"<kmi-short>-<what>"`, e.g. `"a15-66-zswap-header"`; use `"all-..."` for `Target("*")` rules. |
-| `stage` | `1` = before SUSFS patch, `2` = after. |
+| `stage` | `0` = general (default), `1` = before SUSFS patch, `2` = after. |
 | `targets` | Tuple of `Target`, OR'd. |
 | `edit` | An `Edit` instance (see §5). |
 | `when` | Extra guard evaluated against the **current** file content, independent of KMI/sublevel. Use this to react to what the applied patch actually produced. |
@@ -539,7 +543,35 @@ ReplaceExactLine(
 
 ---
 
-### 5.6 `Composite`
+### 5.6 `DeleteFile`
+
+```python
+DeleteFile(patterns: tuple[str, ...])
+```
+
+Deletes the files matching glob pattern(s) relative to the kernel root
+(`rm -f` semantics): no match is not an error, directories are never
+removed, and an absolute pattern or one containing `..` raises
+`CompatError`. Returns `True` only if at least one file was deleted.
+
+```python
+Rule(
+    rule_id="all-abi-protected-exports-remove",
+    targets=(Target("*"),),
+    description="Remove GKI ABI protected-exports lists",
+    edit=DeleteFile(("android/abi_gki_protected_exports_*",)),
+)
+```
+
+#### `file_exists(path)` — optional files
+
+`when=file_exists("some/file")` runs the rule only if the file exists;
+otherwise the rule is logged as skipped. Without it, an edit on a missing
+file raises `CompatError`. Use it for files that exist only on some trees.
+
+---
+
+### 5.7 `Composite`
 
 ```python
 Composite(edits: tuple[Edit, ...])
@@ -596,6 +628,8 @@ Composite((
 | Remove a comment/code block between two unique markers | `RemoveBlock` |
 | Rewrite a structural, possibly multi-line pattern | `ReplaceRegex` |
 | Swap one exact literal line for another | `ReplaceExactLine` |
+| Delete whole files (glob) | `DeleteFile` |
+| Edit a file that exists only on some trees | `when=file_exists("path")` |
 | Rename a symbol/token file-wide | `ReplaceRegex` with `\b...\b`, plus `expected_count` if auditable |
 | Bundle 2+ edits as one logical/trackable change | `Composite` |
 | React to actual file content rather than KMI/sublevel | add `when=...`, often with `targets=(Target("*"),)` |
