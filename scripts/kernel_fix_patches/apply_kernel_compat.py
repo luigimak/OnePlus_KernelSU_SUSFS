@@ -1110,6 +1110,25 @@ RULES: tuple[Rule, ...] = (
             ),
         ),
     ),
+
+    # --- Stage 0 (general): not tied to the SUSFS patch ---------------------
+    Rule(
+        rule_id="all-abi-protected-exports-remove",
+        targets=(Target("*"),),
+        description="Remove GKI ABI protected-exports lists",
+        edit=DeleteFile(("android/abi_gki_protected_exports_*",)),
+    ),
+    Rule(
+        rule_id="all-modules-bzl-empty-protected-modules",
+        targets=(Target("*"),),
+        when=file_exists("modules.bzl"),  # absent on older trees (5.10/5.15)
+        description="Empty protected_modules in modules.bzl",
+        edit=ReplaceRegex(
+            relative_path="modules.bzl",
+            pattern=r"protected_modules = \[.*\]",
+            replacement="protected_modules = []",
+        ),
+    ),
 )
 
 

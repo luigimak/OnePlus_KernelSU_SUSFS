@@ -911,9 +911,10 @@ runs:
       run: |
         echo "::group::Clean Up ABI Protected Exports"
         set -euo pipefail
-        cd "$KERNEL_PLATFORM_FOLDER"
-        rm -f common/android/abi_gki_protected_exports_* || true
-        sed -i 's/protected_modules = \[.*\]/protected_modules = []/' common/modules.bzl || true
+        COMPAT_PY="${GITHUB_WORKSPACE}/action-source/scripts/kernel_fix_patches/apply_kernel_compat.py"
+        # Outside the kernel tree so git clean / repo sync cannot wipe it.
+        STAGE0_STATE="${RUNNER_TEMP}/susfs-compat-state-stage0-${ANDROID_VER}-${KERNEL_VER}.json"
+        python3 "$COMPAT_PY" --stage 0 --root "$COMMON_KERNEL_FOLDER" --kmi "${ANDROID_VER}-${KERNEL_VER}" --sublevel "${TKERNEL_VER##*.}" --soc "$OP_SOC" --state "$STAGE0_STATE"
         echo "::endgroup::"
 
     - name: Add KernelSU Next
