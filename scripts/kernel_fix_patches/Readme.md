@@ -2,12 +2,12 @@
 
 A declarative, idempotent Python engine for adapting Android Common Kernel (ACK) and OEM source trees across KMI branches (`android12-5.10` through `android16-6.12`), sublevels, and vendor quirks (OnePlus, MediaTek, Qualcomm).
 
-Designed to run in two distinct stages (before and after out-of-tree patches such as SUSFS) to guarantee clean, deterministic patch application without fuzzy hunks or broken git states.
+Designed around two stages that run before and after out-of-tree patches such as SUSFS (to guarantee clean, deterministic patch application without fuzzy hunks or broken git states), plus a general stage 0 for edits unrelated to the patch.
 
 ```
-scripts/
+scripts/kernel_fix_patches/
 ├── apply_kernel_compat.py   # this framework
-└── README.md                            # this file
+└── Readme.md                # this file
 ```
 
 ---
@@ -23,8 +23,9 @@ stage 2 (post) ──►  re-inspect the FINAL tree, finish/undo edits
 ```
 
 Stage 0 (**general**, the default) is not part of this sequence: it holds
-edits that are not tied to the SUSFS patch. The workflow calls
-`--stage 0` at the point where the edit has to happen.
+edits that are not tied to the SUSFS patch. A workflow step has to call
+`--stage 0` at the point where the edit has to happen (no rule or step uses
+it yet).
 
 The Python script **never calls `patch` itself**. GitHub Actions is
 responsible for choosing and running the actual SUSFS patch between stage 1
@@ -44,7 +45,7 @@ they never assume anything about where stage 1 left things.
 ## 2. CLI usage
 
 ```bash
-python3 scripts/apply_kernel_compat.py \
+python3 scripts/kernel_fix_patches/apply_kernel_compat.py \
   --stage 1 \
   --root "$COMMON_KERNEL_FOLDER" \
   --kmi "$KMI" \
@@ -54,7 +55,7 @@ python3 scripts/apply_kernel_compat.py \
 
 # ... GitHub Actions applies 50_add_susfs_...patch (or a fixed variant) here ...
 
-python3 scripts/apply_kernel_compat.py \
+python3 scripts/kernel_fix_patches/apply_kernel_compat.py \
   --stage 2 \
   --root "$COMMON_KERNEL_FOLDER" \
   --kmi "$KMI" \
@@ -71,50 +72,26 @@ python3 scripts/apply_kernel_compat.py \
 | `--sublevel` | yes | Integer, e.g. `30` — matched against `Target.min_sublevel`/`max_sublevel` |
 | `--soc` | no | Target SoC name or family, e.g. `dimensity9000`, `kalama`. Defaults to `""`. Matched against `Target.soc` (supports `*` wildcards). |
 | `--state` | no | JSON file tracking which stage-1 rules actually changed something. Defaults to `<root>/.susfs-compat-state.json`. **Use a path outside the kernel tree** (e.g. `$RUNNER_TEMP`) so it isn't accidentally included in build artifacts or git-added. The file is written at the end of **every** run, stage 0 included, so a stage-0 call without `--state` would create it inside the kernel tree. |
-| `--dry-run` | no | Logs what would happen; writes nothing; state file is not updated |
+| `--dry-run` | no | Logs what would happen; writes nothing; state file is not updated. Later rules still see the unmodified files, and stage-2 rules gated by `requires_pre_change` are skipped unless a real stage 1 already ran. |
 
 Exit code `0` = success, `1` = a `CompatError` was raised (handled failure,
-message explains why), `2` = bad `--root`.
+message explains why), `2` = bad `--root` or invalid arguments.
 
-### Recommended GitHub Actions wiring
+### GitHub Actions wiring
 
-```bash
-set -Eeuo pipefail
+The script is called from the **Apply SUSFS Patches** step of
+`.github/actions/build-kernel/action.yml`, which is the reference:
 
-KMI="${{ env.ANDROID_VER }}-${{ env.KERNEL_VER }}"
-SUBLEVEL="${{ env.SUBLEVEL }}"
-STATE_FILE="$RUNNER_TEMP/susfs-compat-${KMI}-${SUBLEVEL}.json"
+1. `--stage 1`, then on `android15-6.6` the `fold_fixup_entries.patch`
+   backport, if the header does not declare it yet.
+2. apply `50_add_susfs_in_<branch>.patch`. If it does not apply cleanly, the
+   step applies the hunks that fit, then the companion
+   `fix_50_add_susfs_in_<branch>.patch`, and fails if any `.rej` is left in a
+   file the fix patch does not cover.
+3. `--stage 2`
 
-cd "$COMMON_KERNEL_FOLDER"
-
-python3 "$GITHUB_WORKSPACE/scripts/apply_kernel_compat.py" \
-  --stage 1 --root "$COMMON_KERNEL_FOLDER" --kmi "$KMI" --sublevel "$SUBLEVEL" --soc "$OP_SOC" \
-  --state "$STATE_FILE"
-
-MAIN_PATCH="$SUSFS_FOLDER/kernel_patches/50_add_susfs_in_${{ env.SUSFS_KERNEL_BRANCH }}.patch"
-FIX_PATCH="$KERNEL_PATCHES_FOLDER/next/susfs_fix_patches/$susfs_version/fix_50_add_susfs_in_${{ env.SUSFS_KERNEL_BRANCH }}.patch"
-
-can_apply() { patch --dry-run --batch --forward --fuzz=0 -p1 < "$1"; }
-apply()     { patch --batch --forward --fuzz=0 -p1 < "$1"; }
-
-if can_apply "$MAIN_PATCH"; then
-  apply "$MAIN_PATCH"
-elif [[ -f "$FIX_PATCH" ]] && can_apply "$FIX_PATCH"; then
-  apply "$FIX_PATCH"
-else
-  echo "::error::Neither the normal nor fixed SUSFS patch applies cleanly."
-  exit 1
-fi
-
-python3 "$GITHUB_WORKSPACE/scripts/apply_kernel_compat.py" \
-  --stage 2 --root "$COMMON_KERNEL_FOLDER" --kmi "$KMI" --sublevel "$SUBLEVEL" --soc "$OP_SOC" \
-  --state "$STATE_FILE"
-```
-
-`FIX_PATCH` here is treated as a **complete alternate** `50_add_susfs...patch`
-for this baseline — not a partial "repair the rejects" patch. Dry-run both,
-apply exactly one. Never apply the main patch partially and then layer a fix
-patch on top of a half-patched tree.
+`--sublevel` is taken from the full kernel version
+(`SUBLEVEL="${TKERNEL_VER##*.}"`) and the state file lives in `$RUNNER_TEMP`.
 
 ---
 
@@ -129,7 +106,7 @@ Target(kmi: str = "*", min_sublevel: int | None = None, max_sublevel: int | None
 | `kmi` | Exact match string, or `"*"` for any KMI |
 | `min_sublevel` | Rule requires `sublevel >= min_sublevel` |
 | `max_sublevel` | Rule requires `sublevel <= max_sublevel` |
-| `soc` | Specific SoC name (e.g. `"kalama"`), wildcard glob (e.g. `"dimensity*"`), tuple of patterns (e.g. `("dimensity*", "helio*")`), or `None` for any SoC. Case-insensitive. |
+| `soc` | Specific SoC name (e.g. `"kalama"`), wildcard glob (e.g. `"dimensity*"`), tuple of patterns (e.g. `("dimensity*", "helio*")`), or `None` for any SoC. Case-insensitive. A rule with `soc` set never matches when `--soc` is empty. |
 
 ```python
 Target("android15-6.6")                                  # any sublevel, any soc
@@ -211,7 +188,7 @@ InsertRelative(
 | `payload` | One or more exact lines to insert, as a contiguous block |
 | `before` | Insert before the anchor line instead of after |
 | `occurrence` | If the anchor matches multiple lines, use `"first"` or `"last"` match |
-| `adjacent` | If `True`, "already applied" requires the payload to sit immediately next to the anchor — not just exist anywhere in the file. Use this when a payload line could plausibly appear elsewhere too (so a naive existence check would false-positive). |
+| `adjacent` | If `True`, "already applied" requires the payload to sit immediately next to the anchor — not just exist anywhere in the file. Use this when a payload line could plausibly appear elsewhere too (so a naive existence check would false-positive). If the payload exists elsewhere but not next to the anchor, `CompatError` is raised. |
 
 **Idempotency rule:** `InsertRelative` checks whether the payload already
 exists as a **contiguous block of consecutive lines** (`_has_contiguous_payload`).
@@ -282,7 +259,7 @@ InsertRelative(
 
 ---
 
-### 5.2 `RemoveExactLines` (updated)
+### 5.2 `RemoveExactLines`
 
 ```python
 RemoveExactLines(
@@ -299,7 +276,7 @@ RemoveExactLines(
 | `relative_path` | File to edit |
 | `lines_to_remove` | One or more exact, whitespace-sensitive lines |
 | `occurrence` | Which match(es), after `within` filtering, to actually remove |
-| `expected_count` | **Strongly recommended.** Raise `CompatError` unless exactly this many matches are found. The single biggest safety net against accidentally nuking every occurrence of a generic line. |
+| `expected_count` | **Strongly recommended.** Raise `CompatError` if there are matches and their number differs from this. **Zero matches is not an error**: the edit returns "no change", which keeps the rule idempotent. The single biggest safety net against accidentally nuking every occurrence of a generic line. |
 | `within` | A `Scope` (see below) restricting which matches are even eligible. Matches outside scope ranges are ignored entirely — not counted, not removed. |
 
 ⚠️ **Without `expected_count` or `within`, this removes every line in the
@@ -325,6 +302,8 @@ brace-depth scanner (`_find_matching_brace`). This means nested blocks,
 nested struct/array initializers, and braces inside `//`/`/* */` comments or
 `"..."`/`'...'` literals do **not** get mistaken for the enclosing block's
 closing brace.
+
+If `start_anchor` matches nothing, `BraceScope` raises `CompatError`.
 
 ```python
 # Scope = the entire body of pagemap_read(), regardless of what's nested
@@ -360,7 +339,9 @@ Known limitations (acceptable for kernel C in practice):
 Simple forward line scan from `start_anchor` to the next `end_anchor`,
 **not** brace-depth aware. Only safe for markers that genuinely cannot
 nest/repeat inside the region (e.g. your own unique comment markers, or a
-flat `#include` block).
+flat `#include` block). If `start_anchor` matches nothing it yields no range
+(nothing is edited); if `end_anchor` never matches, the range extends to the
+end of the file (`RemoveBlock` behaves the same way).
 
 ```python
 LineRangeScope(r"^/\* SUSFS_BLOCK_START \*/$", r"^/\* SUSFS_BLOCK_END \*/$")
@@ -442,7 +423,7 @@ ReplaceRegex(
 | `pattern` | Regex matched against the **whole file content** |
 | `replacement` | Replacement string; supports `\1`, `\2`, ... backreferences |
 | `must_find` | Raise if the pattern matches **zero** times — use for rewrites that must never silently no-op |
-| `expected_count` | Raise unless the substitution count equals exactly this |
+| `expected_count` | Raise if there are substitutions and their number differs from this. With zero matches nothing is raised unless `must_find=True` |
 | `flags` | Default `re.MULTILINE`; add `re.DOTALL` for patterns spanning blank lines |
 
 **Examples**
@@ -652,12 +633,37 @@ Composite((
 
 ## 7. Full case catalog
 
+Cases are patterns. Those marked *(example)* are illustrative and have no rule
+in `RULES`; the others mirror rules in `apply_kernel_compat.py`.
+
+### Rules currently in `RULES`
+
+| rule_id | Stage | Target | Purpose |
+|---|---|---|---|
+| `a15-66-trace-fs-header` | 1 | a15-6.6 | add `trace/hooks/fs.h` to `fs/namespace.c` |
+| `a15-66-zswap-header` | 1 | a15-6.6, ≤57 | add `linux/zswap.h` to `mm/memory.c` |
+| `a15-66-dma-buf-header` | 1 | a15-6.6, ≤92 | add `linux/dma-buf.h` to `fs/proc/base.c` |
+| `a14-61-dma-buf-header` | 1 | a14-6.1 | same, `fs/proc/base.c` |
+| `a15-66-expand-last-vma-block` / `-restore-` | 1 / 2 | a15-6.6, ≤30 | temporary braces (case F) |
+| `a15-66-temporary-pagemap-locals` / `-remove-unused-temporary-pagemap-locals` | 1 / 2 | a15-6.6, ≤30 | temporary locals (case G) |
+| `a13-515-swap-slots-remove-temporarily` / `-restore` | 1 / 2 | a13-5.15, ≥123 | case C |
+| `a13-515-trace-blk-header-temp` / `-revert` | 1 / 2 | a13-5.15 | case R |
+| `a13-515-trace-mm-header-temp` / `-revert` | 1 / 2 | a13-5.15 | case R (`fs/proc/task_mmu.c`) |
+| `a14-61-trace-blk-header-temp` / `-revert` | 1 / 2 | a14-6.1 | case R |
+| `a16-6-12-dma-buf-header-temp` / `-revert` | 1 / 2 | a16-6.12, ≤91 | case R (`fs/exec.c`, `linux/dma-buf.h`) |
+| `namei-set-nameidata-3arg` | 2 | a12-5.10, a13-5.10 | case I |
+| `old-kernel-show-pad-return` | 2 | a12-5.10, a13-5.15, a14-6.1 | case M |
+| `mtk-tfa98xx-firmware-dotdot-exception` | 1 | a12-5.10 ≥226, dimensity/helio | case Q |
+| `dont-export-test-task-ux` | 1 | a14-6.1, ≥141 | drop `EXPORT_SYMBOL_GPL(test_task_ux)` from `block/blk-mq.c` (vendor module exports it) |
+| `oneplus-nord5-align-kabi-ce5` | 1 | a14-6.1, ≥157 | reorder `task_struct` KABI slots in `sched.h` (guarded by `needs_nord5_kabi_alignment`) |
+| `vma-pad-start-fallback` | 2 | any | case L |
+
 ### A — Permanent missing header
 ```python
 Rule(
     rule_id="a14-61-dma-buf-header",
     stage=1,
-    targets=(Target("android14-6.1", max_sublevel=141),),
+    targets=(Target("android14-6.1"),),
     edit=InsertRelative(
         relative_path="fs/proc/base.c",
         anchors=(r"^#include <linux/cpufreq_times\.h>$",),
@@ -774,11 +780,10 @@ revert is skipped — reverting would strip real code, not a leftover shim.
 ### G — Scoped generic-line removal
 ```python
 def temporary_pagemap_locals_are_unused(ctx: Context) -> bool:
-    lines = ctx.read_lines("fs/proc/task_mmu.c")
-    start, end = BraceScope(r"^static ssize_t pagemap_read\(").ranges(lines)[0]
-    body = "\n".join(lines[start:end])
-    stripped = re.sub(r"^\s*unsigned int nr_subpages = __PAGE_SIZE / PAGE_SIZE;\n?", "", body, flags=re.MULTILINE)
-    stripped = re.sub(r"^\s*pagemap_entry_t \*res = NULL;\n?", "", stripped, flags=re.MULTILINE)
+    file = "fs/proc/task_mmu.c"
+    content = ctx.read_text(file)
+    stripped = re.sub(r"(?m)^\tunsigned int nr_subpages = __PAGE_SIZE / PAGE_SIZE;\n?", "", content)
+    stripped = re.sub(r"(?m)^\tpagemap_entry_t \*res = NULL;\n?", "", stripped)
     return (
         re.search(r"\bnr_subpages\b", stripped) is None
         and re.search(r"\bres\b", stripped) is None
@@ -822,7 +827,11 @@ line text alone (`pagemap_entry_t *res = NULL;`) is not unique-looking —
 without scoping, a file-wide removal could delete an unrelated local in a
 different function that happens to share the same declaration text.
 
-### H — Comment/code block deletion
+Note that the `when` predicate, unlike the removal, checks the **whole
+file**: any other `res` or `nr_subpages` in `task_mmu.c` makes it return
+`False`, and the temporary locals are left in place.
+
+### H — Comment/code block deletion *(example)*
 ```python
 Rule(
     rule_id="fdinfo-remove-inline-mask-comment",
@@ -851,7 +860,7 @@ Rule(
 )
 ```
 
-### J — Whole-file symbol rename
+### J — Whole-file symbol rename *(example)*
 ```python
 Rule(
     rule_id="a16-612-rename-vma-pages",
@@ -868,7 +877,7 @@ Leave `expected_count=None` unless you've audited the exact call-site count
 for every SUSFS version you support — otherwise a future SUSFS revision
 adding one more call site would trip a false alarm.
 
-### K — Mutually exclusive stage-2 rules based on final header content
+### K — Mutually exclusive stage-2 rules based on final header content *(example)*
 ```python
 def header_declares_fold_fixup(ctx: Context) -> bool:
     header = ctx.root / "include/linux/page_size_compat.h"
@@ -995,11 +1004,17 @@ See `Composite` example in §5.7.
 ### P — Safety nets on rewrites
 ```python
 ReplaceRegex(..., must_find=True)       # fail loudly if it stops matching
-ReplaceRegex(..., expected_count=4)     # fail loudly if match count drifts
-RemoveExactLines(..., expected_count=1) # fail loudly instead of guessing
+ReplaceRegex(..., expected_count=4)     # fail if it matches, but not 4 times
+RemoveExactLines(..., expected_count=1) # fail if it matches more than once
 ```
 Use these liberally on anything where silently doing nothing (or doing too
 much) would leave code that compiles but behaves wrong.
+
+A rule that matches nothing logs `skip <rule_id>: already in desired state`,
+so that line does not prove the edit was ever needed. Only
+`ReplaceRegex(must_find=True)`, `InsertRelative` (no anchor found),
+`BraceScope` (no start anchor) and a missing file (except for `DeleteFile`)
+turn a miss into an error.
 
 ### Q — SoC-scoped vendor driver exception (glob matching + Composite)
 ```python
@@ -1058,6 +1073,16 @@ Rule(
     ),
 )
 ```
+
+### R — Temporary include for patch context, removed in stage 2
+Stage 1 adds an `#include` so the SUSFS patch context matches
+(`track_pre_change=True`); stage 2 removes it again with
+`RemoveExactLines(expected_count=1)`, gated by `requires_pre_change`.
+- If the include already existed before stage 1, the insert is a no-op,
+  nothing is tracked and the revert is skipped — a native include is never
+  removed.
+- If the patch itself also adds the include, the revert finds 2 matches and
+  fails loudly instead of guessing.
 
 ---
 

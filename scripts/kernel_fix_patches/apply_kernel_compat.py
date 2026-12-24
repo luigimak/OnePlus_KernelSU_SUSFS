@@ -460,10 +460,12 @@ class RemoveExactLines(Edit):
       lines_to_remove One or more EXACT lines (whitespace-sensitive).
       occurrence      "all" (default) | "first" | "last" — which matches
                        (after `within` filtering) to actually remove.
-      expected_count  If set, raise CompatError unless exactly this many
-                       matches are found (pre-occurrence-filtering). This is
-                       the single most important safety net — set it
-                       whenever you can predict the count.
+      expected_count  If set, raise CompatError when there are matches and
+                       their number differs from this (counted before
+                       occurrence filtering). Zero matches is not an error:
+                       apply() returns False. This is the single most
+                       important safety net — set it whenever you can predict
+                       the count.
       within          Optional Scope (BraceScope or LineRangeScope) that
                        restricts which matches are eligible at all. Matches
                        outside the scope's ranges are completely ignored —
@@ -568,8 +570,9 @@ class ReplaceRegex(Edit):
       must_find       If True, raise CompatError when the pattern matches
                        zero times. Use for rewrites that must never silently
                        no-op.
-      expected_count  If set, raise unless the number of substitutions
-                       equals exactly this value.
+      expected_count  If set, raise when there are substitutions and their
+                       number differs from this value. With zero matches
+                       nothing is raised unless must_find is True.
       flags           Default re.MULTILINE. Add re.DOTALL for patterns that
                        must span blank lines.
     """
@@ -698,7 +701,7 @@ class Rule:
 
 # =============================================================================
 # Compatibility recipes
-# (This is the section you extend for new KMI/sublevel cases. See README.md.)
+# (This is the section you extend for new KMI/sublevel cases. See Readme.md.)
 # =============================================================================
 
 RULES: tuple[Rule, ...] = (
